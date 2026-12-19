@@ -289,6 +289,7 @@ func (c *Client) recvFromWgConnRecvmmsg(ctx context.Context, logger *tslog.Logge
 							proxyConn.NewWConn(),
 							proxyConnInfo,
 							proxyConnSendCh,
+							&natEntry.handshake,
 							handler,
 							sesLogger,
 						)
@@ -299,6 +300,7 @@ func (c *Client) recvFromWgConnRecvmmsg(ctx context.Context, logger *tslog.Logge
 						clientAddrPort,
 						clientPktinfop,
 						&natEntry.clientPktinfo,
+						&natEntry.handshake,
 						proxyConn.NewRConn(),
 						wgConn.NewWConn(),
 						wgConnInfo,
@@ -352,6 +354,7 @@ func (c *Client) relayWgToProxySendmmsg(
 	proxyConn *conn.MmsgWConn,
 	proxyConnInfo conn.SocketInfo,
 	proxyConnSendCh <-chan queuedPacket,
+	handshake *clientHandshake,
 	handler packet.Handler,
 	logger *tslog.Logger,
 ) {
@@ -379,7 +382,7 @@ main:
 		}
 
 		var (
-			isHandshake     bool
+			refreshDeadline bool
 			sqpLength       uint32
 			sqpSegmentSize  uint32
 			sqpSegmentCount uint32
@@ -392,11 +395,6 @@ main:
 				wgPacket := wgPacketBuf[:wgPacketLength]
 				wgPacketBuf = wgPacketBuf[wgPacketLength:]
 
-				// Update proxyConn read deadline when rqp contains a WireGuard handshake initiation message.
-				if wgPacket[0] == wireguard.MessageTypeHandshakeInitiation {
-					isHandshake = true
-				}
-
 				dst, err := handler.Encrypt(packetBuf, wgPacket)
 				if err != nil {
 					logger.Warn("Failed to encrypt wgPacket",
@@ -404,6 +402,11 @@ main:
 						tslog.Err(err),
 					)
 					continue
+				}
+
+				// Mark the attempt before sending so a fast reply can clear it.
+				if wgPacket[0] == wireguard.MessageTypeHandshakeInitiation && handshake.initiate() {
+					refreshDeadline = true
 				}
 
 				segmentSize := uint32(len(dst) - len(packetBuf))
@@ -536,7 +539,7 @@ main:
 			burstBatchSize = max(burstBatchSize, n)
 		}
 
-		if isHandshake {
+		if refreshDeadline {
 			if err := proxyConn.SetReadDeadline(time.Now().Add(wireguard.RejectAfterTime)); err != nil {
 				logger.Error("Failed to SetReadDeadline on proxyConn", tslog.Err(err))
 			}
@@ -566,6 +569,7 @@ func (c *Client) relayProxyToWgSendmmsg(
 	clientAddrPort netip.AddrPort,
 	clientPktinfop *conn.Pktinfo,
 	atomicClientPktinfop *atomic.Pointer[conn.Pktinfo],
+	handshake *clientHandshake,
 	proxyConn *conn.MmsgRConn,
 	wgConn *conn.MmsgWConn,
 	wgConnInfo conn.SocketInfo,
@@ -693,6 +697,7 @@ func (c *Client) relayProxyToWgSendmmsg(
 					continue
 				}
 
+				handshake.received()
 				segmentSize := uint32(len(dst) - len(sendPacketBuf))
 
 				switch {

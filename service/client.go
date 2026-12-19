@@ -146,7 +146,24 @@ type ClientConfig struct {
 	PerfConfig
 }
 
+// clientHandshake tracks whether an initiation has already extended the
+// session since the last successfully decapsulated proxy packet.
+type clientHandshake struct {
+	pending atomic.Bool
+}
+
+func (h *clientHandshake) initiate() bool {
+	return !h.pending.Swap(true)
+}
+
+func (h *clientHandshake) received() {
+	if h.pending.Load() {
+		h.pending.Store(false)
+	}
+}
+
 type clientNatEntry struct {
+	handshake clientHandshake
 	// state synchronizes session initialization and shutdown.
 	//
 	//  - Swap the proxyConn in to signal initialization completion.
@@ -557,6 +574,7 @@ func (c *Client) recvFromWgConnGeneric(ctx context.Context, logger *tslog.Logger
 						proxyConn,
 						proxyConnInfo,
 						proxyConnSendCh,
+						&natEntry.handshake,
 						handler,
 						sesLogger,
 					)
@@ -567,6 +585,7 @@ func (c *Client) recvFromWgConnGeneric(ctx context.Context, logger *tslog.Logger
 					clientAddrPort,
 					clientPktinfop,
 					&natEntry.clientPktinfo,
+					&natEntry.handshake,
 					proxyAddrPort,
 					proxyConn,
 					wgConn,
@@ -617,6 +636,7 @@ func (c *Client) relayWgToProxyGeneric(
 	proxyConn *net.UDPConn,
 	proxyConnInfo conn.SocketInfo,
 	proxyConnSendCh <-chan queuedPacket,
+	handshake *clientHandshake,
 	handler packet.Handler,
 	logger *tslog.Logger,
 ) {
@@ -633,7 +653,7 @@ func (c *Client) relayWgToProxyGeneric(
 
 	for rqp := range proxyConnSendCh {
 		var (
-			isHandshake     bool
+			refreshDeadline bool
 			sqpLength       uint32
 			sqpSegmentSize  uint32
 			sqpSegmentCount uint32
@@ -644,11 +664,6 @@ func (c *Client) relayWgToProxyGeneric(
 			wgPacket := wgPacketBuf[:wgPacketLength]
 			wgPacketBuf = wgPacketBuf[wgPacketLength:]
 
-			// Update proxyConn read deadline when rqp contains a WireGuard handshake initiation message.
-			if wgPacket[0] == wireguard.MessageTypeHandshakeInitiation {
-				isHandshake = true
-			}
-
 			dst, err := handler.Encrypt(packetBuf, wgPacket)
 			if err != nil {
 				logger.Warn("Failed to encrypt wgPacket",
@@ -656,6 +671,11 @@ func (c *Client) relayWgToProxyGeneric(
 					tslog.Err(err),
 				)
 				continue
+			}
+
+			// Mark the attempt before sending so a fast reply can clear it.
+			if wgPacket[0] == wireguard.MessageTypeHandshakeInitiation && handshake.initiate() {
+				refreshDeadline = true
 			}
 
 			segmentSize := uint32(len(dst) - len(packetBuf))
@@ -766,7 +786,7 @@ func (c *Client) relayWgToProxyGeneric(
 		sendQueuedPackets = sendQueuedPackets[:0]
 		packetBuf = packetBuf[:0]
 
-		if isHandshake {
+		if refreshDeadline {
 			if err := proxyConn.SetReadDeadline(time.Now().Add(wireguard.RejectAfterTime)); err != nil {
 				logger.Error("Failed to SetReadDeadline on proxyConn", tslog.Err(err))
 			}
@@ -785,6 +805,7 @@ func (c *Client) relayProxyToWgGeneric(
 	clientAddrPort netip.AddrPort,
 	clientPktinfop *conn.Pktinfo,
 	atomicClientPktinfop *atomic.Pointer[conn.Pktinfo],
+	handshake *clientHandshake,
 	proxyAddrPort netip.AddrPort,
 	proxyConn *net.UDPConn,
 	wgConn *net.UDPConn,
@@ -890,6 +911,7 @@ func (c *Client) relayProxyToWgGeneric(
 				continue
 			}
 
+			handshake.received()
 			segmentSize := uint32(len(dst) - len(sendPacketBuf))
 
 			switch {
