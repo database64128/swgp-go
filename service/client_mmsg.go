@@ -379,7 +379,6 @@ main:
 		}
 
 		var (
-			isHandshake     bool
 			sqpLength       uint32
 			sqpSegmentSize  uint32
 			sqpSegmentCount uint32
@@ -391,11 +390,6 @@ main:
 				wgPacketLength := min(len(wgPacketBuf), int(rqp.segmentSize))
 				wgPacket := wgPacketBuf[:wgPacketLength]
 				wgPacketBuf = wgPacketBuf[wgPacketLength:]
-
-				// Update proxyConn read deadline when rqp contains a WireGuard handshake initiation message.
-				if wgPacket[0] == wireguard.MessageTypeHandshakeInitiation {
-					isHandshake = true
-				}
 
 				dst, err := handler.Encrypt(packetBuf, wgPacket)
 				if err != nil {
@@ -534,12 +528,6 @@ main:
 			sendmmsgCount++
 			msgsSent += uint64(n)
 			burstBatchSize = max(burstBatchSize, n)
-		}
-
-		if isHandshake {
-			if err := proxyConn.SetReadDeadline(time.Now().Add(wireguard.RejectAfterTime)); err != nil {
-				logger.Error("Failed to SetReadDeadline on proxyConn", tslog.Err(err))
-			}
 		}
 
 		packetBuf = packetBuf[:0]
@@ -693,6 +681,9 @@ func (c *Client) relayProxyToWgSendmmsg(
 					continue
 				}
 
+				if isHandshakeResponse(dst[len(sendPacketBuf):]) {
+					c.refreshClientDeadline(clientAddrPort, proxyConn.UDPConn, logger)
+				}
 				segmentSize := uint32(len(dst) - len(sendPacketBuf))
 
 				switch {

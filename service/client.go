@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -633,7 +634,6 @@ func (c *Client) relayWgToProxyGeneric(
 
 	for rqp := range proxyConnSendCh {
 		var (
-			isHandshake     bool
 			sqpLength       uint32
 			sqpSegmentSize  uint32
 			sqpSegmentCount uint32
@@ -643,11 +643,6 @@ func (c *Client) relayWgToProxyGeneric(
 			wgPacketLength := min(len(wgPacketBuf), int(rqp.segmentSize))
 			wgPacket := wgPacketBuf[:wgPacketLength]
 			wgPacketBuf = wgPacketBuf[wgPacketLength:]
-
-			// Update proxyConn read deadline when rqp contains a WireGuard handshake initiation message.
-			if wgPacket[0] == wireguard.MessageTypeHandshakeInitiation {
-				isHandshake = true
-			}
 
 			dst, err := handler.Encrypt(packetBuf, wgPacket)
 			if err != nil {
@@ -765,12 +760,6 @@ func (c *Client) relayWgToProxyGeneric(
 
 		sendQueuedPackets = sendQueuedPackets[:0]
 		packetBuf = packetBuf[:0]
-
-		if isHandshake {
-			if err := proxyConn.SetReadDeadline(time.Now().Add(wireguard.RejectAfterTime)); err != nil {
-				logger.Error("Failed to SetReadDeadline on proxyConn", tslog.Err(err))
-			}
-		}
 	}
 
 	logger.Info("Finished relay wgConn -> proxyConn",
@@ -779,6 +768,28 @@ func (c *Client) relayWgToProxyGeneric(
 		tslog.Uint("swgpBytesSent", swgpBytesSent),
 		tslog.Uint("burstSegmentCount", burstSegmentCount),
 	)
+}
+
+// A peer can send its own initiations even when the outbound path is broken.
+// WireGuard validates the response and matches it to an outstanding handshake.
+func isHandshakeResponse(packet []byte) bool {
+	return len(packet) == wireguard.MessageLengthHandshakeResponse &&
+		binary.LittleEndian.Uint32(packet) == wireguard.MessageTypeHandshakeResponse
+}
+
+func (c *Client) refreshClientDeadline(clientAddrPort netip.AddrPort, proxyConn *net.UDPConn, logger *tslog.Logger) {
+	// Serialize with Stop so a late response cannot undo the shutdown deadline.
+	c.mu.Lock()
+	entry := c.table[clientAddrPort]
+	if entry == nil || entry.state.Load() != proxyConn {
+		c.mu.Unlock()
+		return
+	}
+	err := proxyConn.SetReadDeadline(time.Now().Add(wireguard.RejectAfterTime))
+	c.mu.Unlock()
+	if err != nil {
+		logger.Error("Failed to SetReadDeadline on proxyConn", tslog.Err(err))
+	}
 }
 
 func (c *Client) relayProxyToWgGeneric(
@@ -890,6 +901,9 @@ func (c *Client) relayProxyToWgGeneric(
 				continue
 			}
 
+			if isHandshakeResponse(dst[len(sendPacketBuf):]) {
+				c.refreshClientDeadline(clientAddrPort, proxyConn, logger)
+			}
 			segmentSize := uint32(len(dst) - len(sendPacketBuf))
 
 			switch {
