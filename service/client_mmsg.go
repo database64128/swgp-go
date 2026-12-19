@@ -289,7 +289,6 @@ func (c *Client) recvFromWgConnRecvmmsg(ctx context.Context, logger *tslog.Logge
 							proxyConn.NewWConn(),
 							proxyConnInfo,
 							proxyConnSendCh,
-							&natEntry.handshake,
 							handler,
 							sesLogger,
 						)
@@ -300,7 +299,6 @@ func (c *Client) recvFromWgConnRecvmmsg(ctx context.Context, logger *tslog.Logge
 						clientAddrPort,
 						clientPktinfop,
 						&natEntry.clientPktinfo,
-						&natEntry.handshake,
 						proxyConn.NewRConn(),
 						wgConn.NewWConn(),
 						wgConnInfo,
@@ -354,7 +352,6 @@ func (c *Client) relayWgToProxySendmmsg(
 	proxyConn *conn.MmsgWConn,
 	proxyConnInfo conn.SocketInfo,
 	proxyConnSendCh <-chan queuedPacket,
-	handshake *clientHandshake,
 	handler packet.Handler,
 	logger *tslog.Logger,
 ) {
@@ -382,7 +379,6 @@ main:
 		}
 
 		var (
-			refreshDeadline bool
 			sqpLength       uint32
 			sqpSegmentSize  uint32
 			sqpSegmentCount uint32
@@ -402,11 +398,6 @@ main:
 						tslog.Err(err),
 					)
 					continue
-				}
-
-				// Mark the attempt before sending so a fast reply can clear it.
-				if wgPacket[0] == wireguard.MessageTypeHandshakeInitiation && handshake.initiate() {
-					refreshDeadline = true
 				}
 
 				segmentSize := uint32(len(dst) - len(packetBuf))
@@ -539,12 +530,6 @@ main:
 			burstBatchSize = max(burstBatchSize, n)
 		}
 
-		if refreshDeadline {
-			if err := proxyConn.SetReadDeadline(time.Now().Add(wireguard.RejectAfterTime)); err != nil {
-				logger.Error("Failed to SetReadDeadline on proxyConn", tslog.Err(err))
-			}
-		}
-
 		packetBuf = packetBuf[:0]
 		cmsgBuf = cmsgBuf[:0]
 		iovec = iovec[:0]
@@ -569,7 +554,6 @@ func (c *Client) relayProxyToWgSendmmsg(
 	clientAddrPort netip.AddrPort,
 	clientPktinfop *conn.Pktinfo,
 	atomicClientPktinfop *atomic.Pointer[conn.Pktinfo],
-	handshake *clientHandshake,
 	proxyConn *conn.MmsgRConn,
 	wgConn *conn.MmsgWConn,
 	wgConnInfo conn.SocketInfo,
@@ -697,7 +681,9 @@ func (c *Client) relayProxyToWgSendmmsg(
 					continue
 				}
 
-				handshake.received()
+				if isHandshakeResponse(dst[len(sendPacketBuf):]) {
+					c.refreshClientDeadline(clientAddrPort, proxyConn.UDPConn, logger)
+				}
 				segmentSize := uint32(len(dst) - len(sendPacketBuf))
 
 				switch {
